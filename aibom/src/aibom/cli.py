@@ -1261,8 +1261,9 @@ def analyze(
         envvar="AIBOM_LLM_MODEL",
         help=(
             "LLM model name (e.g. gpt-5.4, us.anthropic.claude-sonnet-4-20250514-v1:0).  "
-            "Required: the LLM agent classifies every scanner candidate for "
-            "accurate results (requires 'cisco-aibom[agentic]').  "
+            "Optional: when provided, the LLM agent classifies every scanner "
+            "candidate for maximum accuracy (requires 'cisco-aibom[agentic]').  "
+            "When omitted, runs in deterministic mode (Tier 1+2 only).  "
             "Set via --llm-model or AIBOM_LLM_MODEL env var.  "
             "The legacy 'provider/model' prefix is still accepted."
         ),
@@ -1578,12 +1579,13 @@ def analyze(
             raise typer.Exit(code=1)
     else:
         console.print(
-            "[bold red]Error:[/] --llm-model (or AIBOM_LLM_MODEL env var) is required.\n"
-            "The LLM agent classifies every scanner candidate for accurate results.\n"
-            "Example: cisco-aibom analyze --llm-model gpt-5.4 ./my-repo",
+            "[yellow]Note:[/] Running in deterministic mode (Tier 1+2 only). "
+            "No LLM classification will be performed.\n"
+            "Ambiguous components will be tagged 'needs_agentic' and excluded "
+            "unless --no-strict is set.\n"
+            "For full agentic enrichment, add: --llm-model <model>",
             highlight=False,
         )
-        raise typer.Exit(code=1)
 
     sources_to_process = _gather_analysis_sources(
         sources=sources,

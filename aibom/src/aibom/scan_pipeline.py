@@ -70,7 +70,7 @@ from .cross_ref import (
 from .custom_catalog import CustomCatalogConfig
 from .llm_factory import ensure_llm_runtime_available
 from .models import ScanContext
-from .models.enums import AIComponentType, RelationshipType
+from .models.enums import AIComponentType, DetectionSource, RelationshipType
 from .models.scan import AIComponent, ComponentRelationship
 from .scanners import run_scanners
 from .scanners.dependency_scanner import discover_ai_package_set, is_known_ai_package
@@ -1166,6 +1166,78 @@ def _dedup_relationships(
     return list(seen.values())
 
 
+_AUTO_CONFIRM_TYPES: frozenset[AIComponentType] = frozenset({
+    AIComponentType.DEPENDENCY,
+})
+
+
+def _triage_for_agentic(
+    components: list[AIComponent],
+) -> tuple[list[AIComponent], list[AIComponent]]:
+    """Split components into auto-confirmed and needs-LLM buckets.
+
+    Auto-confirmed components have enough deterministic evidence to skip
+    LLM classification:
+    - Dependencies with ``known_ai_package=True``
+    - Tools detected via ``@tool`` decorator from a known framework
+    - Components with a DuckDB catalog match AND a concrete call site
+    - Models with a resolved model name from call arguments
+
+    Everything else goes to the LLM for confirmation or pruning.
+    """
+    auto_confirmed: list[AIComponent] = []
+    needs_llm: list[AIComponent] = []
+
+    for comp in components:
+        meta = comp.metadata or {}
+
+        if comp.component_type == AIComponentType.DEPENDENCY and meta.get("known_ai_package"):
+            auto_confirmed.append(comp)
+            continue
+
+        if comp.component_type == AIComponentType.TOOL and meta.get("decorated_function"):
+            auto_confirmed.append(comp)
+            continue
+
+        if comp.component_type == AIComponentType.TOOL and meta.get("tool_decorator"):
+            auto_confirmed.append(comp)
+            continue
+
+        if meta.get("kb_id") and meta.get("call_pattern"):
+            auto_confirmed.append(comp)
+            continue
+
+        if (
+            comp.component_type == AIComponentType.TOOL
+            and meta.get("kb_id")
+            and not meta.get("import_statement")
+        ):
+            auto_confirmed.append(comp)
+            continue
+
+        if (
+            comp.component_type in (AIComponentType.AGENT, AIComponentType.AGENT_PROXY)
+            and meta.get("kb_id")
+            and meta.get("assigned_target")
+        ):
+            auto_confirmed.append(comp)
+            continue
+
+        if comp.component_type == AIComponentType.SECRET:
+            auto_confirmed.append(comp)
+            continue
+
+        needs_llm.append(comp)
+
+    _LOGGER.info(
+        "Agentic triage: %d auto-confirmed, %d need LLM (of %d total)",
+        len(auto_confirmed),
+        len(needs_llm),
+        len(components),
+    )
+    return auto_confirmed, needs_llm
+
+
 class ScanPipeline:
     """Four-stage v2 scan pipeline wired into a single ``run()`` call."""
 
@@ -1279,6 +1351,16 @@ class ScanPipeline:
             elapsed_s=elapsed,
             detail=timings[-1].detail,
         )
+
+        from .deterministic_relationships import extract_deterministic_relationships
+
+        det_rels = extract_deterministic_relationships(components)
+        if det_rels:
+            relationships.extend(det_rels)
+            _LOGGER.info(
+                "Deterministic relationships: %d edge(s) derived without LLM",
+                len(det_rels),
+            )
 
         self._emit_progress("stage_started", stage="agentic", total_stages=4)
         t0 = time.monotonic()
@@ -1453,9 +1535,21 @@ class ScanPipeline:
         if not self.llm_config or not components:
             return components, relationships, []
 
+        auto_confirmed, needs_llm = _triage_for_agentic(components)
+
+        if not needs_llm:
+            _LOGGER.info(
+                "Stage 3/4 — all %d components auto-confirmed, skipping LLM",
+                len(auto_confirmed),
+            )
+            return auto_confirmed, relationships, []
+
         _LOGGER.info(
-            "Stage 3/4 — agentic classification (all %d components)",
+            "Stage 3/4 — agentic classification (%d of %d components need LLM, "
+            "%d auto-confirmed)",
+            len(needs_llm),
             len(components),
+            len(auto_confirmed),
         )
 
         ensure_llm_runtime_available(
@@ -1472,13 +1566,13 @@ class ScanPipeline:
             ) from exc
 
         try:
-            deduped, fanout = _dedup_for_agentic(components)
-            if len(deduped) < len(components):
+            deduped, fanout = _dedup_for_agentic(needs_llm)
+            if len(deduped) < len(needs_llm):
                 _LOGGER.info(
                     "Pre-agentic dedup: %d → %d components (%d context-free duplicates removed)",
-                    len(components),
+                    len(needs_llm),
                     len(deduped),
-                    len(components) - len(deduped),
+                    len(needs_llm) - len(deduped),
                 )
 
             model_str = self.llm_config["model"]
@@ -1523,12 +1617,12 @@ class ScanPipeline:
             enriched = _propagate_removals(
                 deduped,
                 enriched,
-                all_candidates=components,
+                all_candidates=needs_llm,
                 pre_fanout_removed_ids=pre_fanout_removed,
             )
-            enriched = _reinstate_protected_dependencies(components, enriched)
+            enriched = _reinstate_protected_dependencies(needs_llm, enriched)
             enriched = _evidence_gate(
-                components,
+                needs_llm,
                 enriched,
                 scan_paths=self.scan_paths,
             )
@@ -1542,12 +1636,13 @@ class ScanPipeline:
             )
 
             enriched = _reject_class_name_models(enriched)
+            final_components = auto_confirmed + enriched
             all_rels = relationships + agentic_rels
-            enriched = _remove_unresolved_embedders(enriched, all_rels)
-            enriched = _drop_env_placeholder_identifiers(enriched)
-            all_rels = _backfill_relationship_instance_ids(all_rels, enriched)
+            final_components = _remove_unresolved_embedders(final_components, all_rels)
+            final_components = _drop_env_placeholder_identifiers(final_components)
+            all_rels = _backfill_relationship_instance_ids(all_rels, final_components)
             self._agentic_token_usage = agentic_token_usage
-            return enriched, all_rels, agentic_flags
+            return final_components, all_rels, agentic_flags
 
         except ImportError:
             raise
